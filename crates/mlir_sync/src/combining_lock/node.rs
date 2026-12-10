@@ -86,8 +86,17 @@ impl Node {
     }
 
     /// Store the next node in the linked list.
-    pub fn store_next(&self, next: NonNull<Self>) {
-        self.next.store(next.as_ptr(), Ordering::Release);
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a live node. Its owner can free it as soon as the
+    /// store is visible, so no `&Node` may live across the store.
+    pub unsafe fn store_next(this: NonNull<Self>, next: NonNull<Self>) {
+        unsafe {
+            (*this.as_ptr())
+                .next
+                .store(next.as_ptr(), Ordering::Release)
+        };
     }
 
     /// Attach the node to a raw lock.
@@ -98,7 +107,7 @@ impl Node {
     pub fn attach(this: NonNull<Self>, raw: &RawLock, combine_limit: usize) {
         match raw.swap_tail(this) {
             Some(prev) => unsafe {
-                prev.as_ref().store_next(this);
+                Node::store_next(prev, this);
                 let mut status;
                 'waiting: {
                     for _ in 0..SPIN_LIMIT {
@@ -207,7 +216,7 @@ mod tests {
                 let node = &node;
                 s.spawn(move || {
                     let local_node = Node::new(noop);
-                    node.store_next(NonNull::from(&local_node));
+                    unsafe { Node::store_next(NonNull::from(node), NonNull::from(&local_node)) };
                     assert_eq!(Node::wait(NonNull::from(&local_node)), DONE);
                 });
             }
