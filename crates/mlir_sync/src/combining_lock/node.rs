@@ -86,15 +86,28 @@ impl Node {
     }
 
     /// Store the next node in the linked list.
-    pub fn store_next(&self, next: NonNull<Self>) {
-        self.next.store(next.as_ptr(), Ordering::Release);
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a live node. Its owner can free it as soon as the
+    /// store is visible, so no `&Node` may live across the store.
+    pub unsafe fn store_next(this: NonNull<Self>, next: NonNull<Self>) {
+        unsafe {
+            (*this.as_ptr())
+                .next
+                .store(next.as_ptr(), Ordering::Release)
+        };
     }
 
     /// Attach the node to a raw lock.
+    ///
+    /// A combiner runs at most `combine_limit` closures, its own included,
+    /// and then makes the next waiting node the head. A limit of zero counts
+    /// as one.
     pub fn attach(this: NonNull<Self>, raw: &RawLock, combine_limit: usize) {
         match raw.swap_tail(this) {
             Some(prev) => unsafe {
-                prev.as_ref().store_next(this);
+                Node::store_next(prev, this);
                 let mut status;
                 'waiting: {
                     for _ in 0..SPIN_LIMIT {
@@ -115,7 +128,8 @@ impl Node {
             }
         }
         let mut cursor = this;
-        for _ in 0..combine_limit {
+        let mut budget = combine_limit.max(1);
+        loop {
             #[cfg(all(feature = "nightly", not(miri)))]
             unsafe {
                 cursor.as_ref().prefetch_next(Ordering::Relaxed);
@@ -123,12 +137,17 @@ impl Node {
             unsafe {
                 (cursor.as_ref().closure)(cursor.as_ptr());
             }
-            match unsafe { cursor.as_ref().load_next(Ordering::Acquire) } {
-                Some(next) => {
-                    Node::wake_as_done(cursor);
-                    cursor = next;
-                }
-                None => break,
+            budget -= 1;
+            let Some(next) = (unsafe { cursor.as_ref().load_next(Ordering::Acquire) }) else {
+                break;
+            };
+            Node::wake_as_done(cursor);
+            cursor = next;
+            if budget == 0 {
+                // `cursor` has not run yet. It takes over the lock and runs
+                // its own closure.
+                Node::wake_as_head(cursor);
+                return;
             }
         }
 
@@ -197,7 +216,7 @@ mod tests {
                 let node = &node;
                 s.spawn(move || {
                     let local_node = Node::new(noop);
-                    node.store_next(NonNull::from(&local_node));
+                    unsafe { Node::store_next(NonNull::from(node), NonNull::from(&local_node)) };
                     assert_eq!(Node::wait(NonNull::from(&local_node)), DONE);
                 });
             }
@@ -211,5 +230,48 @@ mod tests {
                 }
             }
         })
+    }
+
+    struct Counter {
+        raw: RawLock,
+        value: core::cell::UnsafeCell<usize>,
+    }
+
+    unsafe impl Sync for Counter {}
+
+    #[repr(C)]
+    struct IncrementNode<'a> {
+        node: Node,
+        counter: &'a Counter,
+    }
+
+    unsafe extern "C" fn increment(this: *mut Node) {
+        let this = this.cast::<IncrementNode>();
+        unsafe { *(*this).counter.value.get() += 1 };
+    }
+
+    #[test]
+    fn every_closure_runs_when_the_combine_limit_is_reached() {
+        let threads = 4;
+        let iterations = if cfg!(miri) { 16 } else { 4096 };
+        let counter = Counter {
+            raw: RawLock::new(),
+            value: core::cell::UnsafeCell::new(0),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let counter = &counter;
+                s.spawn(move || {
+                    for _ in 0..iterations {
+                        let node = IncrementNode {
+                            node: Node::new(increment),
+                            counter,
+                        };
+                        Node::attach(NonNull::from(&node).cast(), &counter.raw, 1);
+                    }
+                });
+            }
+        });
+        assert_eq!(counter.value.into_inner(), threads * iterations);
     }
 }
