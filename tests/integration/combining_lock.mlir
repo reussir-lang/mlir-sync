@@ -7,10 +7,11 @@ module {
   func.func @combining_lock_capture_shape(%external: i32) {
     %c0_i64 = arith.constant 0 : i64
     %c1_i64 = arith.constant 1 : i64
+    %c7_i64 = arith.constant 7 : i64
     %lock = memref.alloca() : memref<!sync.combining_lock<i64>>
 
     sync.combining_lock.init %lock : memref<!sync.combining_lock<i64>>, %c0_i64 : i64
-    sync.combining_lock.critical_section %lock {combine_limit = 7 : i64}
+    sync.combining_lock.critical_section %lock combine_limit(%c7_i64)
       : memref<!sync.combining_lock<i64>> {
     ^bb0(%payload: memref<i64>):
       %value = memref.load %payload[] : memref<i64>
@@ -60,10 +61,30 @@ module {
     }
     return
   }
+
+  // The limit is a run-time value: it goes to the slow-path call as it is.
+  func.func @combining_lock_runtime_limit(%limit: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %lock = memref.alloca() : memref<!sync.combining_lock<i64>>
+
+    sync.combining_lock.init %lock : memref<!sync.combining_lock<i64>>, %c0_i64 : i64
+    sync.combining_lock.critical_section %lock combine_limit(%limit)
+      : memref<!sync.combining_lock<i64>> {
+    ^bb0(%payload: memref<i64>):
+      %value = memref.load %payload[] : memref<i64>
+      %next = arith.addi %value, %c1_i64 : i64
+      memref.store %next, %payload[] : memref<i64>
+      sync.yield
+    }
+    return
+  }
 }
 
 // ROUNDTRIP: sync.combining_lock.init
-// ROUNDTRIP: sync.combining_lock.critical_section %{{.*}} {combine_limit = 7 : i64}
+// ROUNDTRIP: sync.combining_lock.critical_section %{{.*}} combine_limit(%{{.*}}) : memref<!sync.combining_lock<i64>>
+// ROUNDTRIP-LABEL: func.func @combining_lock_default_limit
+// ROUNDTRIP: sync.combining_lock.critical_section %{{.*}} : memref<!sync.combining_lock<i64>>
 
 // STD-LABEL: func.func private @__sync_combining_lock_slow_{{[0-9]+}}(%arg0: !ptr.ptr<#ptr.generic_space>) attributes {llvm.linkage = #llvm.linkage<internal>, no_inline, sync.passthrough = ["cold"]}
 // STD: %[[RECOVERED_PAYLOAD:.+]]:3 = "sync.combining_lock.recover"(%{{.*}}) : (!ptr.ptr<#ptr.generic_space>) -> (memref<i64>, i32, i64)
@@ -117,3 +138,9 @@ module {
 // Different iterations store different captures into the same node slot, so
 // the node accesses must not carry invariant.group.
 // NOIG-NOT: invariant_group
+
+// STD-LABEL: func.func @combining_lock_runtime_limit(%arg0: i64)
+// STD: func.call @__sync_trampoline_mlir_sync_combining_lock_attach_slow_path(%{{.*}}, %{{.*}}, %arg0)
+
+// LLVM-LABEL: llvm.func @combining_lock_runtime_limit(%arg0: i64)
+// LLVM: llvm.call preserve_mostcc @__sync_trampoline_mlir_sync_combining_lock_attach_slow_path(%{{.*}}, %{{.*}}, %arg0)

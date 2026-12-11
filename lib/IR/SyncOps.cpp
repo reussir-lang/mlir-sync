@@ -547,12 +547,7 @@ mlir::LogicalResult SyncCombiningLockCaptureEndOp::verify() {
 }
 
 mlir::LogicalResult SyncCombiningLockCriticalSectionOp::verify() {
-  if (mlir::failed(verifyCombiningLockMemRef(*this, getLock().getType(), "lock")))
-    return mlir::failure();
-  if (auto combineLimit = getCombineLimitAttr();
-      combineLimit && combineLimit.getInt() <= 0)
-    return emitOpError() << "combine_limit must be positive";
-  return mlir::success();
+  return verifyCombiningLockMemRef(*this, getLock().getType(), "lock");
 }
 
 mlir::LogicalResult SyncCombiningLockCriticalSectionOp::verifyRegions() {

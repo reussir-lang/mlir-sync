@@ -509,11 +509,19 @@ def SyncCombiningLockCriticalSectionOp : SyncCombiningLockOp<"critical_section",
   let description = [{
     `sync.combining_lock.critical_section` tries the combining-lock fast path
     inline and outlines a slow-path callback when contention is observed.
+
+    The optional `combine_limit` operand is the largest number of queued
+    critical sections, its own included, that the thread which becomes the
+    combiner runs before it passes the lock on. The value is unsigned, and 0
+    has the same effect as 1. Without the operand, the combiner has no limit.
   }];
   let arguments = (ins MemRefRankOf<[AnyType], [0]>:$lock,
-                       OptionalAttr<I64Attr>:$combine_limit);
+                       Optional<I64>:$combine_limit);
   let regions = (region SizedRegion<1>:$body);
-  let assemblyFormat = "$lock attr-dict `:` type($lock) regions";
+  let assemblyFormat = [{
+    $lock (`combine_limit` `(` $combine_limit^ `)`)? attr-dict `:` type($lock)
+    regions
+  }];
   let hasVerifier = 1;
   let hasRegionVerifier = 1;
 }
