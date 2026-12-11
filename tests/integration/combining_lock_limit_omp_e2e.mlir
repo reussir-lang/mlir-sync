@@ -13,13 +13,14 @@ module {
     %iters = arith.constant 1000 : index
     %c0_i64 = arith.constant 0 : i64
     %c1_i64 = arith.constant 1 : i64
+    %limit = arith.constant 1 : i64
 
     %lock = memref.alloca() : memref<!sync.combining_lock<i64>>
     sync.combining_lock.init %lock : memref<!sync.combining_lock<i64>>, %c0_i64 : i64
 
     omp.parallel num_threads(%num_threads : i32) {
       scf.for %i = %c0 to %iters step %c1 {
-        sync.combining_lock.critical_section %lock {combine_limit = 1 : i64} : memref<!sync.combining_lock<i64>> {
+        sync.combining_lock.critical_section %lock combine_limit(%limit) : memref<!sync.combining_lock<i64>> {
         ^bb0(%payload: memref<i64>):
           %value = memref.load %payload[] : memref<i64>
           %next = arith.addi %value, %c1_i64 : i64

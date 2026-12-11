@@ -94,7 +94,8 @@ module {
 
   func.func @comb_op_limit1(%l: memref<!sync.combining_lock<i64>>, %tid: i32) {
     %c1 = arith.constant 1 : i64
-    sync.combining_lock.critical_section %l {combine_limit = 1 : i64} : memref<!sync.combining_lock<i64>> {
+    %limit = arith.constant 1 : i64
+    sync.combining_lock.critical_section %l combine_limit(%limit) : memref<!sync.combining_lock<i64>> {
     ^bb0(%p: memref<i64>):
       %v = memref.load %p[] : memref<i64>
       %n = arith.addi %v, %c1 : i64
@@ -109,7 +110,8 @@ module {
 
   func.func @comb_op_limit3(%l: memref<!sync.combining_lock<i64>>, %tid: i32) {
     %c1 = arith.constant 1 : i64
-    sync.combining_lock.critical_section %l {combine_limit = 3 : i64} : memref<!sync.combining_lock<i64>> {
+    %limit = arith.constant 3 : i64
+    sync.combining_lock.critical_section %l combine_limit(%limit) : memref<!sync.combining_lock<i64>> {
     ^bb0(%p: memref<i64>):
       %v = memref.load %p[] : memref<i64>
       %n = arith.addi %v, %c1 : i64

@@ -398,14 +398,13 @@ void emitCombiningLockSlowPath(
   if (rawNode.getType() != nodePtrType)
     nodePtr = mlir::ptr::ToPtrOp::create(rewriter, loc, nodePtrType, rawNode);
   auto lockPtr = materializeRuntimePtr(loc, op.getLock(), lockPtrType, rewriter);
-  int64_t combineLimit = -1;
-  if (auto combineLimitAttr = op.getCombineLimitAttr())
-    combineLimit = combineLimitAttr.getInt();
-  auto combineLimitValue =
-      mlir::arith::ConstantIntOp::create(rewriter, loc, combineLimit, 64);
+  // Without an operand, -1 is usize::MAX in the runtime: no limit.
+  mlir::Value combineLimit = op.getCombineLimit();
+  if (!combineLimit)
+    combineLimit =
+        mlir::arith::ConstantIntOp::create(rewriter, loc, -1, 64).getResult();
   createRuntimeCall(rewriter, loc, attachFunc,
-                    mlir::ValueRange{nodePtr, lockPtr,
-                                     combineLimitValue.getResult()});
+                    mlir::ValueRange{nodePtr, lockPtr, combineLimit});
   SyncCombiningLockCaptureEndOp::create(rewriter, loc, rawNode);
 }
 
