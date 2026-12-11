@@ -119,6 +119,11 @@ unsafe fn linux_futex_wake(uaddr: *const AtomicU32, wake_count: u32) -> Result<u
     }
 }
 
+// `wake_one` and `wake_all` can run after the waiter has freed the futex: a
+// waiter that sees the new word value can return before the waker calls
+// them. They therefore use `this.as_ptr()` as the word address (the struct
+// is transparent) and never create a reference to the futex. The OS calls
+// use only the address.
 #[repr(transparent)]
 pub struct Futex {
     word: AtomicU32,
@@ -267,9 +272,7 @@ impl Futex {
             target_feature = "atomics",
             any(target_arch = "wasm32", target_arch = "wasm64")
         ))]
-        return unsafe {
-            wasm::memory_atomic_notify((*this.as_ptr()).word.as_ptr().cast(), 1) != 0
-        };
+        return unsafe { wasm::memory_atomic_notify(this.as_ptr().cast(), 1) != 0 };
 
         #[cfg(miri)]
         {
@@ -303,7 +306,7 @@ impl Futex {
         #[cfg(all(not(miri), target_os = "linux"))]
         {
             unsafe {
-                linux_futex_wake(core::ptr::addr_of!((*this.as_ptr()).word), 1)
+                linux_futex_wake(this.as_ptr().cast(), 1)
                     .map(|woken| woken != 0)
                     .unwrap_or(false)
             }
@@ -311,7 +314,7 @@ impl Futex {
 
         #[cfg(all(not(miri), target_os = "windows"))]
         unsafe {
-            WakeByAddressSingle((*this.as_ptr()).word.as_ptr().cast());
+            WakeByAddressSingle(this.as_ptr().cast());
         }
         #[cfg(all(not(miri), target_os = "windows"))]
         return false;
@@ -319,7 +322,7 @@ impl Futex {
         #[cfg(all(not(miri), target_os = "macos"))]
         unsafe {
             let _ = os_sync_wake_by_address_any(
-                (*this.as_ptr()).word.as_ptr().cast(),
+                this.as_ptr().cast(),
                 core::mem::size_of::<u32>(),
                 OS_SYNC_WAKE_BY_ADDRESS_NONE,
             );
@@ -343,7 +346,7 @@ impl Futex {
             any(target_arch = "wasm32", target_arch = "wasm64")
         ))]
         unsafe {
-            wasm::memory_atomic_notify((*this.as_ptr()).word.as_ptr().cast(), i32::MAX as u32);
+            wasm::memory_atomic_notify(this.as_ptr().cast(), i32::MAX as u32);
         }
 
         #[cfg(miri)]
@@ -376,20 +379,18 @@ impl Futex {
 
         #[cfg(all(not(miri), target_os = "linux"))]
         {
-            let _ = unsafe {
-                linux_futex_wake(core::ptr::addr_of!((*this.as_ptr()).word), i32::MAX as u32)
-            };
+            let _ = unsafe { linux_futex_wake(this.as_ptr().cast(), i32::MAX as u32) };
         }
 
         #[cfg(all(not(miri), target_os = "windows"))]
         unsafe {
-            WakeByAddressAll((*this.as_ptr()).word.as_ptr().cast());
+            WakeByAddressAll(this.as_ptr().cast());
         }
 
         #[cfg(all(not(miri), target_os = "macos"))]
         unsafe {
             let _ = os_sync_wake_by_address_all(
-                (*this.as_ptr()).word.as_ptr().cast(),
+                this.as_ptr().cast(),
                 core::mem::size_of::<u32>(),
                 OS_SYNC_WAKE_BY_ADDRESS_NONE,
             );
