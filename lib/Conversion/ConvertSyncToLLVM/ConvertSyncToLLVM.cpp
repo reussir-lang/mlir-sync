@@ -147,6 +147,19 @@ mlir::Value getNodePointer(mlir::Operation *op, mlir::Value node,
                                           nodeType, node, {});
 }
 
+/// Returns the entry block of the region of the closest enclosing
+/// `AutomaticAllocationScope` that contains `op`.
+mlir::Block *getAllocationScopeEntryBlock(mlir::Operation *op) {
+  mlir::Operation *scope =
+      op->getParentWithTrait<mlir::OpTrait::AutomaticAllocationScope>();
+  if (!scope)
+    return nullptr;
+  mlir::Region *region = op->getParentRegion();
+  while (region->getParentOp() != scope)
+    region = region->getParentOp()->getParentRegion();
+  return &region->front();
+}
+
 mlir::Value buildStaticZeroRankMemRef(mlir::Location loc,
                                       const mlir::LLVMTypeConverter &converter,
                                       mlir::MemRefType memrefType,
@@ -750,10 +763,21 @@ struct CombiningLockCaptureLowering
     if (!nodeElementType)
       return rewriter.notifyMatchFailure(op, "failed to convert node type");
 
-    auto arraySize = createI64Constant(op.getLoc(), 1, rewriter);
-    auto alloca = mlir::LLVM::AllocaOp::create(
-        rewriter, op.getLoc(), getOpaquePtrType(op.getContext()), nodeElementType,
-        arraySize);
+    // Allocate the node in the entry block of the enclosing allocation scope.
+    // An alloca at the op is a dynamic alloca: in a loop, each slow path would
+    // grow the stack until the function returns.
+    mlir::Block *entryBlock = getAllocationScopeEntryBlock(op);
+    if (!entryBlock)
+      return rewriter.notifyMatchFailure(op, "no enclosing allocation scope");
+    mlir::LLVM::AllocaOp alloca;
+    {
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(entryBlock);
+      auto arraySize = createI64Constant(op.getLoc(), 1, rewriter);
+      alloca = mlir::LLVM::AllocaOp::create(rewriter, op.getLoc(),
+                                            getOpaquePtrType(op.getContext()),
+                                            nodeElementType, arraySize);
+    }
     mlir::LLVM::LifetimeStartOp::create(rewriter, op.getLoc(), alloca.getResult());
 
     auto futexPtr = getCombiningLockFieldPointer(op.getLoc(), alloca.getResult(),
@@ -781,10 +805,7 @@ struct CombiningLockCaptureLowering
     mlir::LLVM::StoreOp::create(rewriter, op.getLoc(), waiting, futexPtr);
     mlir::LLVM::StoreOp::create(rewriter, op.getLoc(), nullPtr.getResult(), nextPtr);
     mlir::LLVM::StoreOp::create(rewriter, op.getLoc(), adaptor.getCallee(),
-                                closurePtr,
-                                /*alignment=*/0, /*isVolatile=*/false,
-                                /*isNonTemporal=*/false,
-                                /*isInvariantGroup=*/true);
+                                closurePtr);
     mlir::LLVM::StoreOp::create(rewriter, op.getLoc(), payloadPtr, payloadPtrField);
 
     auto nodeType = llvm::cast<CombiningLockNodeType>(nodeMemRefType.getElementType());
@@ -797,10 +818,8 @@ struct CombiningLockCaptureLowering
       auto captureFieldPtr = getCombiningLockFieldPointer(
           op.getLoc(), alloca.getResult(), nodeElementType,
           {0, static_cast<int32_t>(index + 4)}, rewriter);
-      mlir::LLVM::StoreOp::create(rewriter, op.getLoc(), captureValue, captureFieldPtr,
-                                  /*alignment=*/0, /*isVolatile=*/false,
-                                  /*isNonTemporal=*/false,
-                                  /*isInvariantGroup=*/true);
+      mlir::LLVM::StoreOp::create(rewriter, op.getLoc(), captureValue,
+                                  captureFieldPtr);
     }
 
     auto nodeDescriptor = buildStaticZeroRankMemRef(op.getLoc(), converter,
@@ -865,12 +884,7 @@ struct CombiningLockRecoverLowering
           {0, static_cast<int32_t>(index + 4)}, rewriter);
       auto capture = mlir::LLVM::LoadOp::create(rewriter, op.getLoc(),
                                                 loweredCaptureType,
-                                                captureFieldPtr,
-                                                /*alignment=*/0,
-                                                /*isVolatile=*/false,
-                                                /*isNonTemporal=*/false,
-                                                /*isInvariant=*/false,
-                                                /*isInvariantGroup=*/true);
+                                                captureFieldPtr);
       replacements.push_back(capture.getResult());
     }
 

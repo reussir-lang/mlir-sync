@@ -73,6 +73,19 @@ fn last_os_error() -> i32 {
     unsafe { *__error() }
 }
 
+/// Threads blocked in `Futex::wait` under Miri, with the address of the
+/// futex they wait on. The table is outside the futex, as a kernel wait queue
+/// is, so a wake on a futex that its owner has freed reads no freed memory.
+#[cfg(miri)]
+static MIRI_WAITERS: Mutex<Vec<(usize, Thread)>> = Mutex::new(Vec::new());
+
+#[cfg(miri)]
+fn miri_waiters() -> std::sync::MutexGuard<'static, Vec<(usize, Thread)>> {
+    MIRI_WAITERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(all(not(miri), target_os = "linux"))]
 #[inline]
 unsafe fn linux_futex_wait(uaddr: *const AtomicU32, expected: u32) -> Result<(), Errno> {
@@ -106,19 +119,20 @@ unsafe fn linux_futex_wake(uaddr: *const AtomicU32, wake_count: u32) -> Result<u
     }
 }
 
-#[cfg_attr(not(miri), repr(transparent))]
+// `wake_one` and `wake_all` can run after the waiter has freed the futex: a
+// waiter that sees the new word value can return before the waker calls
+// them. They therefore use `this.as_ptr()` as the word address (the struct
+// is transparent) and never create a reference to the futex. The OS calls
+// use only the address.
+#[repr(transparent)]
 pub struct Futex {
     word: AtomicU32,
-    #[cfg(miri)]
-    waiters: Mutex<Vec<Thread>>,
 }
 
 impl Futex {
     pub const fn new(init: u32) -> Self {
         Self {
             word: AtomicU32::new(init),
-            #[cfg(miri)]
-            waiters: Mutex::new(Vec::new()),
         }
     }
 
@@ -155,21 +169,20 @@ impl Futex {
 
         #[cfg(miri)]
         loop {
-            if unsafe { (*this.as_ptr()).word.load(Ordering::Acquire) } != expected {
-                return;
-            }
-
+            let addr = this.as_ptr().addr();
             {
-                let mut waiters = unsafe { &(*this.as_ptr()).waiters }
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut waiters = miri_waiters();
                 if unsafe { (*this.as_ptr()).word.load(Ordering::Acquire) } != expected {
                     return;
                 }
-                waiters.push(thread::current());
+                waiters.push((addr, thread::current()));
             }
 
             thread::park();
+            // After a spurious wake-up the entry is still in the table.
+            let me = thread::current().id();
+            miri_waiters()
+                .retain(|(waiter_addr, waiter)| *waiter_addr != addr || waiter.id() != me);
         }
 
         #[cfg(all(
@@ -259,20 +272,20 @@ impl Futex {
             target_feature = "atomics",
             any(target_arch = "wasm32", target_arch = "wasm64")
         ))]
-        return unsafe {
-            wasm::memory_atomic_notify((*this.as_ptr()).word.as_ptr().cast(), 1) != 0
-        };
+        return unsafe { wasm::memory_atomic_notify(this.as_ptr().cast(), 1) != 0 };
 
         #[cfg(miri)]
         {
+            let addr = this.as_ptr().addr();
             let waiter = {
-                let mut guard = unsafe { &(*this.as_ptr()).waiters }
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(waiter) = guard.pop() else {
+                let mut waiters = miri_waiters();
+                let Some(index) = waiters
+                    .iter()
+                    .position(|(waiter_addr, _)| *waiter_addr == addr)
+                else {
                     return false;
                 };
-                waiter
+                waiters.remove(index).1
             };
             waiter.unpark();
             return true;
@@ -293,7 +306,7 @@ impl Futex {
         #[cfg(all(not(miri), target_os = "linux"))]
         {
             unsafe {
-                linux_futex_wake(core::ptr::addr_of!((*this.as_ptr()).word), 1)
+                linux_futex_wake(this.as_ptr().cast(), 1)
                     .map(|woken| woken != 0)
                     .unwrap_or(false)
             }
@@ -301,7 +314,7 @@ impl Futex {
 
         #[cfg(all(not(miri), target_os = "windows"))]
         unsafe {
-            WakeByAddressSingle((*this.as_ptr()).word.as_ptr().cast());
+            WakeByAddressSingle(this.as_ptr().cast());
         }
         #[cfg(all(not(miri), target_os = "windows"))]
         return false;
@@ -309,7 +322,7 @@ impl Futex {
         #[cfg(all(not(miri), target_os = "macos"))]
         unsafe {
             let _ = os_sync_wake_by_address_any(
-                (*this.as_ptr()).word.as_ptr().cast(),
+                this.as_ptr().cast(),
                 core::mem::size_of::<u32>(),
                 OS_SYNC_WAKE_BY_ADDRESS_NONE,
             );
@@ -333,19 +346,21 @@ impl Futex {
             any(target_arch = "wasm32", target_arch = "wasm64")
         ))]
         unsafe {
-            wasm::memory_atomic_notify((*this.as_ptr()).word.as_ptr().cast(), i32::MAX as u32);
+            wasm::memory_atomic_notify(this.as_ptr().cast(), i32::MAX as u32);
         }
 
         #[cfg(miri)]
         {
-            let waiters = {
-                let mut guard = unsafe { &(*this.as_ptr()).waiters }
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.drain(..).collect::<Vec<_>>()
-            };
+            let addr = this.as_ptr().addr();
+            let mut woken = Vec::new();
+            miri_waiters().retain(|(waiter_addr, waiter)| {
+                if *waiter_addr == addr {
+                    woken.push(waiter.clone());
+                }
+                *waiter_addr != addr
+            });
 
-            for waiter in waiters {
+            for waiter in woken {
                 waiter.unpark();
             }
         }
@@ -364,20 +379,18 @@ impl Futex {
 
         #[cfg(all(not(miri), target_os = "linux"))]
         {
-            let _ = unsafe {
-                linux_futex_wake(core::ptr::addr_of!((*this.as_ptr()).word), i32::MAX as u32)
-            };
+            let _ = unsafe { linux_futex_wake(this.as_ptr().cast(), i32::MAX as u32) };
         }
 
         #[cfg(all(not(miri), target_os = "windows"))]
         unsafe {
-            WakeByAddressAll((*this.as_ptr()).word.as_ptr().cast());
+            WakeByAddressAll(this.as_ptr().cast());
         }
 
         #[cfg(all(not(miri), target_os = "macos"))]
         unsafe {
             let _ = os_sync_wake_by_address_all(
-                (*this.as_ptr()).word.as_ptr().cast(),
+                this.as_ptr().cast(),
                 core::mem::size_of::<u32>(),
                 OS_SYNC_WAKE_BY_ADDRESS_NONE,
             );
